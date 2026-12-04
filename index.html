@@ -1319,6 +1319,18 @@
       return out;
     }
 
+    // Break time per local date, split at midnight the same way as study time.
+    function breakByDate(session) {
+      const total = session.breakDurationMs || 0;
+      const parts = (session.segments || []).filter((g) => g.kind === 'break' && g.durationMs > 0);
+      const sum = parts.reduce((a, g) => a + g.durationMs, 0);
+      const out = new Map();
+      if (!total) return out;
+      if (!sum) out.set(session.dateKey, total);
+      else for (const g of parts) out.set(g.dateKey, (out.get(g.dateKey) || 0) + total * (g.durationMs / sum));
+      return out;
+    }
+
     const studyOn = (sessions, key) => sessions.reduce((a, s) => a + (studyByDate(s).get(key) || 0), 0);
 
     function liveStudyOn(state, key, now = Date.now()) {
@@ -1877,7 +1889,7 @@
         let remainingMs = null;
 
         if (s.mode === 'pomodoro') {
-          const targetPhase = s.status === 'break'
+          const targetPhase = s.phase !== 'focus'
             ? (s.phase === 'long_break' ? s.longBreakDurationMs : s.shortBreakDurationMs)
             : s.focusDurationMs;
           remainingMs = Math.max(0, targetPhase - livePhaseMs);
@@ -2010,10 +2022,13 @@
         if (!s || s.mode !== 'pomodoro') return;
 
         if (s.status === 'running' && s.phase === 'focus') {
+          let endAt = now;
           if (s.anchorEpochMs && now > s.anchorEpochMs) {
-            const delta = now - s.anchorEpochMs;
+            const cap = Math.max(0, s.focusDurationMs - (s.phaseElapsedBeforePauseMs || 0));
+            const delta = Math.min(now - s.anchorEpochMs, cap);
+            endAt = s.anchorEpochMs + delta;
             s.accumulatedStudyMs += delta;
-            s.segments.push(...splitRangeByLocalMidnight(s.anchorEpochMs, now, 'study'));
+            s.segments.push(...splitRangeByLocalMidnight(s.anchorEpochMs, endAt, 'study'));
           }
           s.completedCycles = (s.completedCycles || 0) + 1;
           s.phaseElapsedBeforePauseMs = 0;
@@ -2022,7 +2037,7 @@
             const isLong = s.completedCycles % (s.cyclesBeforeLongBreak || 4) === 0;
             s.phase = isLong ? 'long_break' : 'short_break';
             s.status = 'break';
-            s.anchorEpochMs = now;
+            s.anchorEpochMs = endAt;
             s.lastHeartbeatMs = now;
             await this.repo.saveActiveState(s);
             this.onPhaseComplete({ completedPhase: 'focus', nextPhase: s.phase, cycles: s.completedCycles });
@@ -2039,9 +2054,11 @@
           }
         } else if (s.status === 'break') {
           if (s.anchorEpochMs && now > s.anchorEpochMs) {
-            const delta = now - s.anchorEpochMs;
+            const bTarget = s.phase === 'long_break' ? s.longBreakDurationMs : s.shortBreakDurationMs;
+            const cap = Math.max(0, bTarget - (s.phaseElapsedBeforePauseMs || 0));
+            const delta = Math.min(now - s.anchorEpochMs, cap);
             s.accumulatedBreakMs += delta;
-            s.segments.push(...splitRangeByLocalMidnight(s.anchorEpochMs, now, 'break'));
+            s.segments.push(...splitRangeByLocalMidnight(s.anchorEpochMs, s.anchorEpochMs + delta, 'break'));
           }
           s.phase = 'focus';
           s.status = 'paused';
@@ -2259,17 +2276,24 @@
         const day = d.getDay();
         const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
         const dateKey = toDateKey(now);
+        const nowMin = d.getHours() * 60 + d.getMinutes();
+        const prevMs = Math.max(this._lastEvalMs || now - 60000, now - 15 * 60000);
+        const pd = new Date(prevMs);
+        const prevMin = toDateKey(prevMs) === dateKey ? pd.getHours() * 60 + pd.getMinutes() : -1;
+        this._lastEvalMs = now;
 
         const reminders = await this.repo.getReminders();
         for (const r of reminders) {
           if (!r.enabled) continue;
           if (Array.isArray(r.daysOfWeek) && !r.daysOfWeek.includes(day)) continue;
-          if (r.time24 === hm) {
+          const [rh, rmin] = String(r.time24 || '').split(':').map(Number);
+          const rMin = rh * 60 + rmin;
+          if (Number.isFinite(rMin) && rMin > prevMin && rMin <= nowMin) {
             await this.fire({
               type: 'reminder',
-              dedupKey: `rem-${r.id}-${dateKey}-${hm}`,
+              dedupKey: `rem-${r.id}-${dateKey}-${r.time24}`,
               title: `Study Reminder: ${r.title}`,
-              body: `Scheduled for ${hm}`,
+              body: `Scheduled for ${r.time24}`,
               settings
             });
           }
@@ -2278,7 +2302,9 @@
         if (settings?.soundConfig?.enableTargetNotReachedReminder) {
           const targetHm = settings.soundConfig.targetReminderTime || '20:00';
           const targetMs = settings.dailyTargetMs || 0;
-          if (hm === targetHm && targetMs > 0 && todayStudyMs < targetMs) {
+          const [th, tm] = String(targetHm).split(':').map(Number);
+          const tMin = th * 60 + tm;
+          if (Number.isFinite(tMin) && tMin > prevMin && tMin <= nowMin && targetMs > 0 && todayStudyMs < targetMs) {
             await this.fire({
               type: 'target_reminder',
               dedupKey: `target-not-met-${dateKey}`,
@@ -2323,7 +2349,7 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
     }
 
     function openPrintablePdfReport({ periodLabel, totalStudyMs, avgDailyMs, sessionCount, goalCompletionPct, courseRows }) {
@@ -2374,16 +2400,6 @@
       const pct = Math.min(100, Math.round((todayTotal / targetMs) * 100));
       const met = todayTotal >= targetMs;
 
-      if (met && app.settings?.soundConfig?.enableTargetCompleteAlarm) {
-        app.notifier.fire({
-          type: 'target_complete',
-          dedupKey: `target-done-${todayKey}`,
-          title: 'Daily Study Target Reached',
-          body: 'You reached today’s study target.',
-          settings: app.settings
-        });
-      }
-
       const weekKeys = [];
       for (let i = -6; i <= 0; i++) weekKeys.push(addDaysToDateKey(todayKey, i));
       const weekTotals = weekKeys.map((k) => {
@@ -2412,14 +2428,14 @@
           <div class="card goal-card">
             <div class="card-header-row">
               <span class="section-label">Today's study time</span>
-              <span class="pill ${met ? 'pill-success' : 'pill-accent'}">${met ? '✓ Target Met' : 'In progress'}</span>
+              <span id="home-goal-pill" class="pill ${met ? 'pill-success' : 'pill-accent'}">${met ? '✓ Target Met' : (todayTotal > 0 || snap.sessionId ? 'In progress' : 'Not started')}</span>
             </div>
-            <div class="goal-value tabular-nums">${formatHoursMinutes(todayTotal)}</div>
+            <div id="home-goal-value" class="goal-value tabular-nums">${formatHoursMinutes(todayTotal)}</div>
             <div class="progress-track">
-              <div class="progress-fill" style="width:${pct}%;"></div>
+              <div id="home-goal-fill" class="progress-fill" style="width:${pct}%;"></div>
             </div>
             <div class="goal-foot row-meta tabular-nums">
-              <span>${pct}% of your daily goal</span>
+              <span id="home-goal-pct">${pct}% of your daily goal</span>
               <span>Target: ${formatHoursMinutes(targetMs)}</span>
             </div>
 
@@ -2444,7 +2460,7 @@
 
           <div class="stat-row">
             <div class="stat-tile"><strong class="tabular-nums">${streak}</strong><span>Day streak</span></div>
-            <div class="stat-tile"><strong class="tabular-nums">${formatHoursMinutes(weekTotals.reduce((a, b) => a + b, 0))}</strong><span>Last 7 days</span></div>
+            <div class="stat-tile"><strong id="home-week-total" class="tabular-nums">${formatHoursMinutes(weekTotals.reduce((a, b) => a + b, 0))}</strong><span>Last 7 days</span></div>
             <div class="stat-tile"><strong class="tabular-nums">${sessions.length}</strong><span>Sessions</span></div>
           </div>
 
@@ -2494,6 +2510,7 @@
         </div>
       `;
 
+      app._homeCtx = { savedToday, targetMs, todayKey, weekKeys, savedWeek: weekKeys.map((k) => studyOn(sessions, k)) };
       container.querySelector('#btn-set-clock')?.addEventListener('click', () => app.navigate('clock'));
 
       container.querySelector('#btn-resume-int')?.addEventListener('click', async () => {
@@ -2526,62 +2543,16 @@
 
       const selCourse = snap.courseId || '';
       const selTopic = snap.topicId || '';
-      const selActivity = snap.activity || 'textbook_reading';
+      const selActivity = (isIdle && !app.timer.state?.activityPicked) ? '' : (snap.activity || 'textbook_reading');
       const courseTopics = topics.filter((t) => !selCourse || t.courseId === selCourse);
       const pomo = app.settings.pomodoroConfig || DEFAULT_SETTINGS.pomodoroConfig;
+      const keep = { f: container.querySelector('#pomo-focus')?.value, b: container.querySelector('#pomo-break')?.value, on: container.querySelector('#pomo-breaks')?.checked };
 
       container.innerHTML = `
         <div class="view-stack">
           <div class="card">
-            <div class="segmented" role="tablist" aria-label="Timer Mode">
-              <button type="button" class="seg-btn ${snap.mode === 'stopwatch' ? 'active' : ''}" data-mode="stopwatch">Stopwatch</button>
-              <button type="button" class="seg-btn ${snap.mode === 'pomodoro' ? 'active' : ''}" data-mode="pomodoro">Pomodoro</button>
-            </div>
-
-            ${snap.mode === 'pomodoro' && isIdle ? `
-              <div class="form-grid-2" style="margin-top:var(--space-3);">
-                <div class="field">
-                  <label for="pomo-focus">Focus (min)</label>
-                  <input type="number" id="pomo-focus" class="input" min="1" max="180" value="${esc(pomo.focusMinutes)}" />
-                </div>
-                <div class="field">
-                  <label for="pomo-break">Break (min)</label>
-                  <input type="number" id="pomo-break" class="input" min="1" max="60" value="${esc(pomo.shortBreakMinutes)}" />
-                </div>
-              </div>
-              <div class="switch-row">
-                <span class="row-meta">Break intervals (tracked separately; never counted as study)</span>
-                <label class="switch">
-                  <input type="checkbox" id="pomo-breaks" ${pomo.enableBreaks ? 'checked' : ''} />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            ` : ''}
-
-            <div class="timer-display-box" style="margin-top:var(--space-3);">
-              <div class="timer-ring" id="timer-ring"><div class="timer-ring-inner">
-              <span class="phase-badge ${isBreak ? 'is-break' : ''}">
-                ${isBreak ? `BREAK (${snap.phase === 'long_break' ? 'LONG' : 'SHORT'})` : (isRunning ? 'FOCUSING' : (isPaused ? 'PAUSED' : 'READY'))}
-              </span>
-              <div id="live-clock-digits" class="timer-digits tabular-nums">${formatDuration(snap.displayMs)}</div>
-              </div></div>
-              <div class="row-meta tabular-nums">
-                Study: <strong id="live-study-counter">${formatDuration(snap.studyMs)}</strong> · Break (uncounted): <strong id="live-break-counter">${formatDuration(snap.breakMs)}</strong>
-              </div>
-            </div>
-
-            <div class="action-row">
-              ${isIdle ? `<button type="button" id="btn-start" class="btn btn-primary btn-lg">Start Session</button>` : ''}
-              ${(isRunning || isBreak) ? `<button type="button" id="btn-pause" class="btn btn-secondary btn-lg">Pause</button>` : ''}
-              ${isPaused ? `<button type="button" id="btn-resume" class="btn btn-primary btn-lg">Resume</button>` : ''}
-              ${isBreak ? `<button type="button" id="btn-skip" class="btn btn-ghost">Skip Break</button>` : ''}
-              ${!isIdle ? `<button type="button" id="btn-end" class="btn btn-danger">End & Save</button>` : ''}
-            </div>
-          </div>
-
-          <div class="card">
             <div class="card-header-row" style="margin-bottom:var(--space-2);">
-              <h3 class="card-title">Course, Topic & Activity</h3>
+              <h3 class="card-title">Set up your session</h3>
               <button type="button" id="btn-to-courses" class="btn btn-ghost btn-sm">+ Courses</button>
             </div>
             <div class="form-grid-2">
@@ -2602,8 +2573,57 @@
             <div class="field" style="margin-top:var(--space-3);">
               <label for="clk-activity">Activity</label>
               <select id="clk-activity" class="select">
+                ${selActivity === '' ? '<option value="" disabled selected>Select activity…</option>' : ''}
                 ${ACTIVITIES.map((a) => `<option value="${a.id}" ${a.id === selActivity ? 'selected' : ''}>${a.label}</option>`).join('')}
               </select>
+            </div>
+            <div class="section-label" style="margin-top:var(--space-3);">Timer mode</div>
+            <div class="segmented" role="tablist" aria-label="Timer Mode">
+              <button type="button" class="seg-btn ${snap.mode === 'stopwatch' ? 'active' : ''}" data-mode="stopwatch">Stopwatch</button>
+              <button type="button" class="seg-btn ${snap.mode === 'pomodoro' ? 'active' : ''}" data-mode="pomodoro">Pomodoro</button>
+            </div>
+
+            ${snap.mode === 'pomodoro' && isIdle ? `
+              <div class="form-grid-2" style="margin-top:var(--space-3);">
+                <div class="field">
+                  <label for="pomo-focus">Focus (min)</label>
+                  <input type="number" id="pomo-focus" class="input" min="1" max="180" value="${esc(keep.f ?? pomo.focusMinutes)}" />
+                </div>
+                <div class="field">
+                  <label for="pomo-break">Break (min)</label>
+                  <input type="number" id="pomo-break" class="input" min="1" max="60" value="${esc(keep.b ?? pomo.shortBreakMinutes)}" />
+                </div>
+              </div>
+              <div class="switch-row">
+                <span class="row-meta">Break intervals (tracked separately; never counted as study)</span>
+                <label class="switch">
+                  <input type="checkbox" id="pomo-breaks" ${(keep.on ?? pomo.enableBreaks) ? 'checked' : ''} />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            ` : ''}
+
+          </div>
+
+          <div class="card">
+            <div class="timer-display-box" style="margin-top:var(--space-3);">
+              <div class="timer-ring" id="timer-ring"><div class="timer-ring-inner">
+              <span class="phase-badge ${isBreak ? 'is-break' : ''}">
+                ${isBreak ? `BREAK (${snap.phase === 'long_break' ? 'LONG' : 'SHORT'})` : (isRunning ? 'FOCUSING' : (isPaused ? 'PAUSED' : 'READY'))}
+              </span>
+              <div id="live-clock-digits" class="timer-digits tabular-nums">${formatDuration(snap.displayMs)}</div>
+              </div></div>
+              <div class="row-meta tabular-nums">
+                Study: <strong id="live-study-counter">${formatDuration(snap.studyMs)}</strong> · Break (uncounted): <strong id="live-break-counter">${formatDuration(snap.breakMs)}</strong>
+              </div>
+            </div>
+
+            <div class="action-row">
+              ${isIdle ? `<button type="button" id="btn-start" class="btn btn-primary btn-lg">Start Session</button>` : ''}
+              ${(isRunning || isBreak) ? `<button type="button" id="btn-pause" class="btn btn-secondary btn-lg">Pause</button>` : ''}
+              ${isPaused ? `<button type="button" id="btn-resume" class="btn btn-primary btn-lg">Resume</button>` : ''}
+              ${isBreak ? `<button type="button" id="btn-skip" class="btn btn-ghost">Skip Break</button>` : ''}
+              ${!isIdle ? `<button type="button" id="btn-end" class="btn btn-danger">End & Save</button>` : ''}
             </div>
           </div>
 
@@ -2677,14 +2697,19 @@
       topicBox.addEventListener('change', commitNames);
 
       container.querySelectorAll('.seg-btn[data-mode]').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', async () => {
           if (!isIdle) return app.showToast('End active session first to switch mode.', 'warn');
+          await commitNames();
           app.timer.state.mode = btn.dataset.mode;
           renderClock(container, app);
         });
       });
 
       container.querySelector('#btn-start')?.addEventListener('click', async () => {
+        const need = (sel, msg) => { app.showToast(msg, 'warn'); container.querySelector(sel)?.focus(); };
+        if (!container.querySelector('#clk-course-name')?.value.trim()) return need('#clk-course-name', 'Step 1: type your course.');
+        if (!container.querySelector('#clk-topic-name')?.value.trim()) return need('#clk-topic-name', 'Step 2: type the topic.');
+        if (!container.querySelector('#clk-activity')?.value) return need('#clk-activity', 'Step 3: select an activity.');
         // Must be requested directly from the tap.
         if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
           Promise.resolve(Notification.requestPermission()).then(() => app.updateRunningNotice()).catch(() => {});
@@ -2692,8 +2717,8 @@
         await commitNames();
         await app.timer.startSession({
           mode: app.timer.state?.mode || app.settings.defaultMode,
-          focusMinutes: Number(container.querySelector('#pomo-focus')?.value) || pomo.focusMinutes,
-          shortBreakMinutes: Number(container.querySelector('#pomo-break')?.value) || pomo.shortBreakMinutes,
+          focusMinutes: Math.min(180, Math.max(1, Number(container.querySelector('#pomo-focus')?.value) || pomo.focusMinutes)),
+          shortBreakMinutes: Math.min(60, Math.max(1, Number(container.querySelector('#pomo-break')?.value) || pomo.shortBreakMinutes)),
           enableBreaks: container.querySelector('#pomo-breaks')?.checked ?? pomo.enableBreaks,
           courseId: container.querySelector('#clk-course')?.value || '',
           topicId: container.querySelector('#clk-topic')?.value || '',
@@ -2729,6 +2754,7 @@
             </div>
           `;
           bodyEl.querySelector('#btn-save-sess')?.addEventListener('click', async () => {
+            if (curSnap.studyMs < 1000) return app.showToast('No study time recorded. Use Discard instead.', 'warn');
             const notes = bodyEl.querySelector('#sess-notes')?.value || '';
             const tags = (bodyEl.querySelector('#sess-tags')?.value || '').split(',').map((x) => x.trim()).filter(Boolean);
             const saved = await app.timer.finalizeSession({
@@ -2742,7 +2768,12 @@
             app.showToast(`Saved ${formatHoursMinutes(saved.studyDurationMs)} study time.`);
             renderClock(container, app);
           });
-          bodyEl.querySelector('#btn-discard-sess')?.addEventListener('click', async () => {
+          bodyEl.querySelector('#btn-discard-sess')?.addEventListener('click', async (ev) => {
+            if (!ev.currentTarget.dataset.armed) {
+              ev.currentTarget.dataset.armed = '1';
+              ev.currentTarget.textContent = 'Tap again to discard';
+              return;
+            }
             await app.timer.discardActiveSession(app.settings);
             close();
             app.showToast('Session discarded.', 'warn');
@@ -2752,7 +2783,9 @@
       });
 
       container.querySelector('#clk-activity')?.addEventListener('change', async (e) => {
-        await app.timer.setAssignment({ activity: e.target.value });
+        const activity = e.target.value;
+        await commitNames();
+        await app.timer.setAssignment({ activity, activityPicked: true });
       });
       container.querySelector('#btn-to-courses')?.addEventListener('click', () => app.navigate('courses'));
 
@@ -2781,7 +2814,9 @@
               mode: bodyEl.querySelector('#tpl-mode')?.value || 'stopwatch',
               courseId: container.querySelector('#clk-course')?.value || '',
               topicId: container.querySelector('#clk-topic')?.value || '',
-              activity: container.querySelector('#clk-activity')?.value || 'textbook_reading'
+              activity: container.querySelector('#clk-activity')?.value || 'textbook_reading',
+              focusMinutes: Number(container.querySelector('#pomo-focus')?.value) || pomo.focusMinutes,
+              breakMinutes: Number(container.querySelector('#pomo-break')?.value) || pomo.shortBreakMinutes
             });
             close();
             app.showToast('Template saved.');
@@ -2997,7 +3032,7 @@
       const breakByDay = new Map();
       for (const s of sessions) {
         for (const [k, v] of studyByDate(s)) studyByDay.set(k, (studyByDay.get(k) || 0) + v);
-        breakByDay.set(s.dateKey, (breakByDay.get(s.dateKey) || 0) + (s.breakDurationMs || 0));
+        for (const [k, v] of breakByDate(s)) breakByDay.set(k, (breakByDay.get(k) || 0) + v);
       }
 
       const first = new Date(year, month, 1);
@@ -3214,6 +3249,7 @@
             const time24 = bodyEl.querySelector('#r-time')?.value || '07:30';
             const courseId = bodyEl.querySelector('#r-course')?.value || '';
             const daysOfWeek = [...bodyEl.querySelectorAll('.r-day:checked')].map((x) => Number(x.value));
+            if (daysOfWeek.length === 0) return app.showToast('Pick at least one day.', 'warn');
             await app.repo.saveReminder({ title, time24, courseId, daysOfWeek, enabled: true });
             close();
             app.showToast('Reminder added.');
@@ -3487,10 +3523,9 @@
             `;
             bodyEl.querySelector('#btn-ed-save')?.addEventListener('click', async () => {
               const mins = Math.max(0, Number(bodyEl.querySelector('#ed-m')?.value) || 0);
-              await app.repo.updateSession(item.id, {
-                studyDurationMs: mins * 60000,
-                notes: (bodyEl.querySelector('#ed-n')?.value || '').trim()
-              });
+              const patch = { notes: (bodyEl.querySelector('#ed-n')?.value || '').trim() };
+              if (mins !== Math.round((item.studyDurationMs || 0) / 60000)) patch.studyDurationMs = mins * 60000;
+              await app.repo.updateSession(item.id, patch);
               close();
               app.showToast('Session updated.');
               renderHistory(container, app);
@@ -3729,7 +3764,7 @@
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
         app.showToast('Backup JSON downloaded.');
       });
 
@@ -3759,7 +3794,7 @@
             });
           });
         } catch (err) {
-          app.showToast(`Invalid backup file: ${esc(err.message)}`, 'error');
+          app.showToast(`Invalid backup file: ${err.message}`, 'error');
         }
       });
     }
@@ -3950,6 +3985,10 @@
           }
           ring.style.setProperty('--pct', `${(frac * 100).toFixed(2)}%`);
         }
+        if (this.route === 'home' && this._homeCtx) {
+          const sec = Math.floor(Date.now() / 1000);
+          if (sec !== this._homeSec) { this._homeSec = sec; this._updateHomeLive(); }
+        }
         const d = document.getElementById('live-clock-digits');
         if (d) d.textContent = formatDuration(snap.displayMs);
         const st = document.getElementById('live-study-counter');
@@ -3957,6 +3996,36 @@
         const br = document.getElementById('live-break-counter');
         if (br) br.textContent = formatDuration(snap.breakMs);
         if (this.focusOpen) this._syncFocus(snap);
+      }
+
+      _updateHomeLive() {
+        const c = this._homeCtx;
+        const goalEl = document.getElementById('home-goal-value');
+        if (!c || !goalEl) return;
+        const now = Date.now();
+        if (toDateKey(now) !== c.todayKey) { this.navigate('home', true); return; }
+        const st = this.timer.state;
+        const active = st?.sessionId ? liveStudyOn(st, c.todayKey, now) : 0;
+        const total = c.savedToday + active;
+        const pct = Math.min(100, Math.round((total / c.targetMs) * 100));
+        const met = total >= c.targetMs;
+        goalEl.textContent = formatHoursMinutes(total);
+        const fill = document.getElementById('home-goal-fill'); if (fill) fill.style.width = `${pct}%`;
+        const pc = document.getElementById('home-goal-pct'); if (pc) pc.textContent = `${pct}% of your daily goal`;
+        const wk = c.weekKeys.map((k, i) => c.savedWeek[i] + (st?.sessionId ? liveStudyOn(st, k, now) : 0));
+        const wkEl = document.getElementById('home-week-total');
+        if (wkEl) wkEl.textContent = formatHoursMinutes(wk.reduce((a, b) => a + b, 0));
+        const wkMax = Math.max(c.targetMs, ...wk, 1);
+        document.querySelectorAll('.week-col').forEach((col, i) => {
+          if (wk[i] === undefined) return;
+          const v = col.querySelector('.week-val'); if (v) v.textContent = wk[i] ? formatHoursMinutes(wk[i]) : '–';
+          const f = col.querySelector('.week-fill'); if (f) f.style.height = `${Math.round((wk[i] / wkMax) * 100)}%`;
+        });
+        const pill = document.getElementById('home-goal-pill');
+        if (pill) {
+          pill.className = `pill ${met ? 'pill-success' : 'pill-accent'}`;
+          pill.textContent = met ? '✓ Target Met' : (total > 0 || st?.sessionId ? 'In progress' : 'Not started');
+        }
       }
 
       updateRunningNotice() {
@@ -4025,9 +4094,20 @@
         timerEl.textContent = formatDuration(snap.displayMs);
         if (metaEl) metaEl.textContent = `Study: ${formatDuration(snap.studyMs)} · Break: ${formatDuration(snap.breakMs)}`;
 
+        if (ctrlEl.dataset.k === snap.status) return;
+        ctrlEl.dataset.k = snap.status;
         if (snap.status === 'idle') {
           ctrlEl.innerHTML = `<button type="button" id="f-start" class="btn btn-primary btn-lg">Start Stopwatch</button>`;
-          ctrlEl.querySelector('#f-start')?.addEventListener('click', () => this.timer.startSession({}, this.settings));
+          ctrlEl.querySelector('#f-start')?.addEventListener('click', () => {
+            const st = this.timer.state;
+            if (!st?.courseId || !st?.topicId || !st?.activityPicked) {
+              this.showToast('Set course, topic and activity first.', 'warn');
+              this.setFocusMode(false);
+              this.navigate('clock');
+              return;
+            }
+            this.timer.startSession({}, this.settings);
+          });
         } else if (snap.status === 'running' || snap.status === 'break') {
           ctrlEl.innerHTML = `
             <button type="button" id="f-pause" class="btn btn-secondary btn-lg">Pause</button>
@@ -4036,14 +4116,14 @@
           `;
           ctrlEl.querySelector('#f-pause')?.addEventListener('click', () => this.timer.pauseSession());
           ctrlEl.querySelector('#f-skip')?.addEventListener('click', () => this.timer.skipBreak());
-          ctrlEl.querySelector('#f-end')?.addEventListener('click', () => { this.setFocusMode(false); this.navigate('clock'); });
+          ctrlEl.querySelector('#f-end')?.addEventListener('click', async () => { await this.setFocusMode(false); await this.navigate('clock'); document.getElementById('btn-end')?.click(); });
         } else {
           ctrlEl.innerHTML = `
             <button type="button" id="f-res" class="btn btn-primary btn-lg">Resume</button>
             <button type="button" id="f-end" class="btn btn-danger btn-lg">End & Save</button>
           `;
           ctrlEl.querySelector('#f-res')?.addEventListener('click', () => this.timer.resumeSession());
-          ctrlEl.querySelector('#f-end')?.addEventListener('click', () => { this.setFocusMode(false); this.navigate('clock'); });
+          ctrlEl.querySelector('#f-end')?.addEventListener('click', async () => { await this.setFocusMode(false); await this.navigate('clock'); document.getElementById('btn-end')?.click(); });
         }
       }
 
@@ -4105,6 +4185,16 @@
             const todayKey = toDateKey(Date.now());
             const todayMs = studyOn(sessions, todayKey) + liveStudyOn(this.timer.state, todayKey);
             await this.notifier.evaluateReminders(this.settings, todayMs);
+            const goalMs = Math.max(60000, this.settings.dailyTargetMs || 2 * 3600000);
+            if (this.settings.soundConfig?.enableTargetCompleteAlarm && todayMs >= goalMs) {
+              await this.notifier.fire({
+                type: 'target_complete',
+                dedupKey: `target-done-${todayKey}`,
+                title: 'Daily Study Target Reached',
+                body: 'You reached today’s study target.',
+                settings: this.settings
+              });
+            }
           } catch (_) {}
         };
         tick();
@@ -4116,7 +4206,7 @@
         const badge = document.getElementById('network-badge');
         if (!badge) return;
         const on = navigator.onLine;
-        badge.textContent = on ? 'Offline Ready' : 'Offline Mode';
+        badge.textContent = on ? (navigator.serviceWorker?.controller ? 'Offline Ready' : 'Online') : 'Offline Mode';
         badge.className = on ? 'status-pill pill-accent' : 'status-pill pill-warning';
       }
 
@@ -4134,12 +4224,14 @@
           const r = (window.location.hash || '').replace(/^#\/?/, '') || 'home';
           if (r !== this.route) this.navigate(r, true);
         });
+        // Browsers keep audio muted until a tap; unlock it on the first one so alarms can be heard later.
+        document.addEventListener('pointerdown', () => { try { this.audio._context(); } catch (_) {} }, { once: true });
         window.addEventListener('online', () => this._syncOnlineStatus());
         window.addEventListener('offline', () => this._syncOnlineStatus());
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
             if (this.focusOpen && this.settings.wakeLockEnabled) this._acquireWakeLock();
-            this.navigate(this.route, true);
+            if (this.route === 'home') this.navigate('home', true);
           }
         });
         if (window.matchMedia) {
@@ -4154,7 +4246,7 @@
     window.addEventListener('DOMContentLoaded', () => readClock.start());
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
-      navigator.serviceWorker.ready.then(() => readClock.updateRunningNotice());
+      navigator.serviceWorker.ready.then(() => { readClock.updateRunningNotice(); readClock._syncOnlineStatus(); });
     }
   </script>
 </body>
