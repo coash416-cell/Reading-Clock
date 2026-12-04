@@ -4247,6 +4247,7 @@
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
       navigator.serviceWorker.ready.then(() => { readClock.updateRunningNotice(); readClock._syncOnlineStatus(); });
+      navigator.serviceWorker.addEventListener('controllerchange', () => readClock._syncOnlineStatus());
     }
   </script>
 </body>
