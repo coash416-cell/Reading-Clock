@@ -600,6 +600,23 @@
       resize: vertical;
     }
 
+    .combo { position: relative; }
+    .combo-input { padding-right: 46px; }
+    .combo-btn {
+      position: absolute; top: 0; right: 0; width: 46px; height: 100%; min-height: 42px;
+      border: 0; background: transparent; color: var(--text-secondary);
+      font-size: 18px; line-height: 1; cursor: pointer; border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    }
+    .combo-list {
+      position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 40;
+      margin: 0; padding: 4px; list-style: none; max-height: 220px; overflow-y: auto;
+      background: var(--bg-elevated); border: 1px solid var(--accent-primary); border-radius: var(--radius-md);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    }
+    .combo-item { padding: 12px; border-radius: 8px; cursor: pointer; color: var(--text-primary); font-size: var(--text-sm); }
+    .combo-item:hover, .combo-item:active { background: var(--accent-ring); }
+    .combo-empty { padding: 12px; color: var(--text-secondary); font-size: var(--text-sm); }
+
     .input:focus, .select:focus, .textarea:focus {
       outline: 2px solid var(--accent-ring);
       border-color: var(--accent-primary);
@@ -2485,6 +2502,16 @@
 
           <div class="card">
             <div class="card-header-row" style="margin-bottom:var(--space-3);">
+              <h3 class="card-title">Study Summary</h3>
+            </div>
+            <div class="action-row">
+              <button type="button" id="btn-home-sum-week" class="btn btn-secondary">Weekly summary</button>
+              <button type="button" id="btn-home-sum-month" class="btn btn-secondary">Monthly summary</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header-row" style="margin-bottom:var(--space-3);">
               <h3 class="card-title">Recent Sessions</h3>
               <button type="button" id="btn-home-history" class="btn btn-ghost btn-sm">History →</button>
             </div>
@@ -2525,6 +2552,11 @@
       });
 
       container.querySelector('#btn-home-analytics')?.addEventListener('click', () => app.navigate('analytics'));
+      ['week', 'month'].forEach((per) => container.querySelector(`#btn-home-sum-${per}`)?.addEventListener('click', () => {
+        container.dataset.sumPeriod = per;
+        container.dataset.sumOffset = '0';
+        app.navigate('summary');
+      }));
       container.querySelector('#btn-home-history')?.addEventListener('click', () => app.navigate('history'));
     }
 
@@ -2541,16 +2573,39 @@
       const isBreak = snap.status === 'break';
       const isPaused = snap.status === 'paused';
 
+      // Two screens: 1) set up the session, 2) the timer with the Start button.
+      if (!isIdle) app._clockWasActive = true;
+      else if (app._clockWasActive) { app._clockWasActive = false; app.clockStage = 'setup'; }
+      const wantSetup = isIdle ? app.clockStage !== 'timer' : app.clockStage === 'edit';
+      const stage = wantSetup ? 'setup' : 'timer';
+
       const selCourse = snap.courseId || '';
       const selTopic = snap.topicId || '';
       const selActivity = (isIdle && !app.timer.state?.activityPicked) ? '' : (snap.activity || 'textbook_reading');
       const courseTopics = topics.filter((t) => !selCourse || t.courseId === selCourse);
       const pomo = app.settings.pomodoroConfig || DEFAULT_SETTINGS.pomodoroConfig;
-      const keep = { f: container.querySelector('#pomo-focus')?.value, b: container.querySelector('#pomo-break')?.value, on: container.querySelector('#pomo-breaks')?.checked };
+      const keep = { f: container.querySelector('#pomo-focus')?.value ?? app.clockDraft?.focusMinutes, b: container.querySelector('#pomo-break')?.value ?? app.clockDraft?.breakMinutes, on: container.querySelector('#pomo-breaks')?.checked ?? app.clockDraft?.enableBreaks };
+
+      const draft = app.clockDraft || {};
+      const sumCourse = courses.find((c) => c.id === selCourse)?.name || '–';
+      const sumTopic = topics.find((t) => t.id === selTopic)?.name || '–';
+      const sumMins = (ms, fb) => Math.round((ms || fb * 60000) / 60000);
+      const sumMode = snap.mode === 'pomodoro'
+        ? `Pomodoro · focus ${isIdle ? (draft.focusMinutes ?? pomo.focusMinutes) : sumMins(snap.focusDurationMs, pomo.focusMinutes)} min · break ${isIdle ? (draft.breakMinutes ?? pomo.shortBreakMinutes) : sumMins(snap.shortBreakDurationMs, pomo.shortBreakMinutes)} min`
+        : 'Stopwatch';
 
       container.innerHTML = `
         <div class="view-stack">
-          <div class="card">
+          ${stage === 'timer' ? `<div class="card">
+            <div class="card-header-row" style="margin-bottom:var(--space-2);">
+              <h3 class="card-title">${esc(sumCourse)}</h3>
+              <button type="button" id="btn-edit-setup" class="btn btn-ghost btn-sm">Edit</button>
+            </div>
+            <div class="row-meta">${esc(sumTopic)} · ${activityLabel(selActivity || snap.activity)}</div>
+            <div class="row-meta">${esc(sumMode)}</div>
+          </div>` : ''}
+
+          ${stage === 'setup' ? `<div class="card">
             <div class="card-header-row" style="margin-bottom:var(--space-2);">
               <h3 class="card-title">Set up your session</h3>
               <button type="button" id="btn-to-courses" class="btn btn-ghost btn-sm">+ Courses</button>
@@ -2558,14 +2613,20 @@
             <div class="form-grid-2">
               <div class="field">
                 <label for="clk-course-name">Course</label>
-                <input type="text" id="clk-course-name" class="input" list="clk-course-list" maxlength="80" autocomplete="off" placeholder="e.g. Anatomy" value="${esc(courses.find((c) => c.id === selCourse)?.name || '')}" />
-                <datalist id="clk-course-list">${courses.map((c) => `<option value="${esc(c.name)}"></option>`).join('')}</datalist>
+                <div class="combo">
+                  <input type="text" id="clk-course-name" class="input combo-input" maxlength="80" autocomplete="off" placeholder="e.g. Anatomy" value="${esc(courses.find((c) => c.id === selCourse)?.name || '')}" />
+                  <button type="button" class="combo-btn" tabindex="-1" aria-label="Show saved courses">▾</button>
+                  <ul class="combo-list" id="clk-course-list" role="listbox" hidden></ul>
+                </div>
                 <input type="hidden" id="clk-course" value="${esc(selCourse)}" />
               </div>
               <div class="field">
                 <label for="clk-topic-name">Topic</label>
-                <input type="text" id="clk-topic-name" class="input" list="clk-topic-list" maxlength="120" autocomplete="off" placeholder="e.g. Upper limb" value="${esc(topics.find((t) => t.id === selTopic)?.name || '')}" />
-                <datalist id="clk-topic-list">${courseTopics.map((t) => `<option value="${esc(t.name)}"></option>`).join('')}</datalist>
+                <div class="combo">
+                  <input type="text" id="clk-topic-name" class="input combo-input" maxlength="120" autocomplete="off" placeholder="e.g. Upper limb" value="${esc(topics.find((t) => t.id === selTopic)?.name || '')}" />
+                  <button type="button" class="combo-btn" tabindex="-1" aria-label="Show saved topics">▾</button>
+                  <ul class="combo-list" id="clk-topic-list" role="listbox" hidden></ul>
+                </div>
                 <input type="hidden" id="clk-topic" value="${esc(selTopic)}" />
               </div>
             </div>
@@ -2603,9 +2664,10 @@
               </div>
             ` : ''}
 
-          </div>
+            <button type="button" id="btn-continue" class="btn btn-primary btn-lg btn-block" style="margin-top:var(--space-4);">${isIdle ? 'Continue to timer' : 'Done'}</button>
+          </div>` : ''}
 
-          <div class="card">
+          ${stage === 'timer' ? `<div class="card">
             <div class="timer-display-box" style="margin-top:var(--space-3);">
               <div class="timer-ring" id="timer-ring"><div class="timer-ring-inner">
               <span class="phase-badge ${isBreak ? 'is-break' : ''}">
@@ -2625,9 +2687,9 @@
               ${isBreak ? `<button type="button" id="btn-skip" class="btn btn-ghost">Skip Break</button>` : ''}
               ${!isIdle ? `<button type="button" id="btn-end" class="btn btn-danger">End & Save</button>` : ''}
             </div>
-          </div>
+          </div>` : ''}
 
-          <div class="card">
+          ${stage === 'setup' && isIdle ? `<div class="card">
             <div class="card-header-row" style="margin-bottom:var(--space-2);">
               <h3 class="card-title">Session Templates</h3>
               <button type="button" id="btn-new-tpl" class="btn btn-secondary btn-sm">+ Save Preset</button>
@@ -2647,7 +2709,7 @@
                 `).join('')}
               </div>
             `}
-          </div>
+          </div>` : ''}
         </div>
       `;
 
@@ -2658,8 +2720,46 @@
       const topicIdBox = field('#clk-topic');
       const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
       let pending = Promise.resolve();
+      let courseNames = courses.map((c) => c.name);
+      let topicNames = courseTopics.map((t) => t.name);
+
+      // Own suggestion list: the arrow opens it without focusing the box, so the cursor never jumps to that side.
+      const makeCombo = (input, getItems) => {
+        const wrap = input.parentElement;
+        const btn = wrap.querySelector('.combo-btn');
+        const list = wrap.querySelector('.combo-list');
+        const show = (filter, allowEmpty) => {
+          const f = (filter || '').trim().toLowerCase();
+          const items = getItems().filter((n) => !f || n.toLowerCase().includes(f));
+          if (!items.length && !allowEmpty) { list.hidden = true; return; }
+          list.innerHTML = items.length
+            ? items.map((n) => `<li role="option" class="combo-item" data-v="${esc(n)}">${esc(n)}</li>`).join('')
+            : '<li class="combo-empty">Nothing saved yet. Type a name.</li>';
+          list.hidden = false;
+        };
+        const hide = () => { list.hidden = true; };
+        const keepFocus = (e) => e.preventDefault();
+        [btn, list].forEach((el) => { el.addEventListener('pointerdown', keepFocus); el.addEventListener('mousedown', keepFocus); });
+        btn.addEventListener('click', () => (list.hidden ? show('', true) : hide()));
+        list.addEventListener('click', (e) => {
+          const li = e.target.closest('.combo-item');
+          if (!li) return;
+          input.value = li.dataset.v;
+          hide();
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        input.addEventListener('input', () => show(input.value, false));
+        input.addEventListener('blur', () => setTimeout(hide, 150));
+      };
+      if (!window.__comboOutside) {
+        window.__comboOutside = true;
+        document.addEventListener('pointerdown', (e) => {
+          document.querySelectorAll('.combo-list').forEach((l) => { if (!l.parentElement.contains(e.target)) l.hidden = true; });
+        });
+      }
 
       const resolveNames = async () => {
+        if (!courseBox || !topicBox) return;
         const courseName = courseBox.value.trim();
         const topicName = topicBox.value.trim();
         let courseId = '';
@@ -2686,15 +2786,21 @@
         if (app.timer.state.sessionId) await app.repo.saveActiveState(app.timer.state);
         const known = (await app.repo.getTopics()).filter((t) => !courseId || t.courseId === courseId);
         app.updateRunningNotice();
-        field('#clk-topic-list').innerHTML = known.map((t) => `<option value="${esc(t.name)}"></option>`).join('');
+        topicNames = known.map((t) => t.name);
+        courseNames = (await app.repo.getCourses()).map((c) => c.name);
       };
       const commitNames = () => (pending = pending.then(resolveNames).catch(() => app.showToast('Could not save course or topic.', 'error')));
 
-      courseBox.addEventListener('change', () => {
+      if (courseBox && topicBox) {
+        makeCombo(courseBox, () => courseNames);
+        makeCombo(topicBox, () => topicNames);
+      }
+
+      courseBox?.addEventListener('change', () => {
         topicBox.value = '';
         commitNames();
       });
-      topicBox.addEventListener('change', commitNames);
+      topicBox?.addEventListener('change', commitNames);
 
       container.querySelectorAll('.seg-btn[data-mode]').forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -2705,24 +2811,48 @@
         });
       });
 
-      container.querySelector('#btn-start')?.addEventListener('click', async () => {
+      container.querySelector('#btn-continue')?.addEventListener('click', async () => {
         const need = (sel, msg) => { app.showToast(msg, 'warn'); container.querySelector(sel)?.focus(); };
         if (!container.querySelector('#clk-course-name')?.value.trim()) return need('#clk-course-name', 'Step 1: type your course.');
         if (!container.querySelector('#clk-topic-name')?.value.trim()) return need('#clk-topic-name', 'Step 2: type the topic.');
         if (!container.querySelector('#clk-activity')?.value) return need('#clk-activity', 'Step 3: select an activity.');
+        await commitNames();
+        if (isIdle) {
+          app.clockDraft = {
+            focusMinutes: Math.min(180, Math.max(1, Number(container.querySelector('#pomo-focus')?.value) || pomo.focusMinutes)),
+            breakMinutes: Math.min(60, Math.max(1, Number(container.querySelector('#pomo-break')?.value) || pomo.shortBreakMinutes)),
+            enableBreaks: container.querySelector('#pomo-breaks')?.checked ?? pomo.enableBreaks
+          };
+        }
+        app.clockStage = 'timer';
+        renderClock(container, app);
+      });
+
+      container.querySelector('#btn-edit-setup')?.addEventListener('click', () => {
+        app.clockStage = isIdle ? 'setup' : 'edit';
+        renderClock(container, app);
+      });
+
+      container.querySelector('#btn-start')?.addEventListener('click', async () => {
+        const st = app.timer.state;
+        if (!st?.courseId || !st?.topicId || !st?.activityPicked) {
+          app.showToast('Set up course, topic and activity first.', 'warn');
+          app.clockStage = 'setup';
+          return renderClock(container, app);
+        }
         // Must be requested directly from the tap.
         if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
           Promise.resolve(Notification.requestPermission()).then(() => app.updateRunningNotice()).catch(() => {});
         }
-        await commitNames();
+        const d = app.clockDraft || {};
         await app.timer.startSession({
-          mode: app.timer.state?.mode || app.settings.defaultMode,
-          focusMinutes: Math.min(180, Math.max(1, Number(container.querySelector('#pomo-focus')?.value) || pomo.focusMinutes)),
-          shortBreakMinutes: Math.min(60, Math.max(1, Number(container.querySelector('#pomo-break')?.value) || pomo.shortBreakMinutes)),
-          enableBreaks: container.querySelector('#pomo-breaks')?.checked ?? pomo.enableBreaks,
-          courseId: container.querySelector('#clk-course')?.value || '',
-          topicId: container.querySelector('#clk-topic')?.value || '',
-          activity: container.querySelector('#clk-activity')?.value || 'textbook_reading'
+          mode: st.mode || app.settings.defaultMode,
+          focusMinutes: d.focusMinutes ?? pomo.focusMinutes,
+          shortBreakMinutes: d.breakMinutes ?? pomo.shortBreakMinutes,
+          enableBreaks: d.enableBreaks ?? pomo.enableBreaks,
+          courseId: st.courseId,
+          topicId: st.topicId,
+          activity: st.activity || 'textbook_reading'
         }, app.settings);
       });
 
@@ -3419,8 +3549,244 @@
       });
     }
 
+    /* =========================================================================
+       WEEKLY & MONTHLY SUMMARY
+       ========================================================================= */
+    async function renderSummary(container, app) {
+      const [sessions, courses, topics] = await Promise.all([app.repo.getAllSessions(), app.repo.getCourses(), app.repo.getTopics()]);
+      const courseName = new Map(courses.map((c) => [c.id, c.name]));
+      const topicName = new Map(topics.map((t) => [t.id, t.name]));
+      const period = container.dataset.sumPeriod === 'month' ? 'month' : 'week';
+      let offset = Number(container.dataset.sumOffset || 0);
+      if (!(offset <= 0)) offset = 0;
+      const todayKey = toDateKey(Date.now());
+      const target = Math.max(60000, app.settings.dailyTargetMs || 2 * 3600000);
+      const state = app.timer.state;
+      const perSession = sessions.map((s) => ({ s, study: studyByDate(s), brk: breakByDate(s) }));
+
+      const rangeFor = (off) => {
+        const t = parseDateKey(todayKey);
+        if (period === 'week') {
+          const dow = (t.getDay() + 6) % 7; // Monday first
+          const start = addDaysToDateKey(todayKey, -dow + off * 7);
+          return Array.from({ length: 7 }, (_, i) => addDaysToDateKey(start, i));
+        }
+        const first = new Date(t.getFullYear(), t.getMonth() + off, 1);
+        const n = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+        return Array.from({ length: n }, (_, i) => toDateKey(new Date(first.getFullYear(), first.getMonth(), i + 1).getTime()));
+      };
+
+      const aggregate = (days) => {
+        const set = new Set(days);
+        const out = {
+          days, perDay: days.map(() => 0), total: 0, breakMs: 0, sessionCount: 0, longest: 0,
+          byCourse: new Map(), byTopic: new Map(), byActivity: new Map(), byMode: { stopwatch: 0, pomodoro: 0 }, byHour: Array(24).fill(0)
+        };
+        const add = (map, key, ms) => map.set(key, (map.get(key) || 0) + ms);
+        for (const { s, study, brk } of perSession) {
+          let part = 0;
+          for (const [k, v] of study) if (set.has(k)) { part += v; out.perDay[days.indexOf(k)] += v; }
+          for (const [k, v] of brk) if (set.has(k)) out.breakMs += v;
+          if (part <= 0) continue;
+          out.total += part; out.sessionCount++;
+          if (set.has(s.dateKey)) out.longest = Math.max(out.longest, s.studyDurationMs || 0);
+          add(out.byCourse, s.courseId || '', part);
+          if (s.topicId) add(out.byTopic, s.topicId, part);
+          add(out.byActivity, s.activity || 'other', part);
+          out.byMode[s.mode === 'pomodoro' ? 'pomodoro' : 'stopwatch'] += part;
+          if (Number.isFinite(s.startTime)) out.byHour[new Date(s.startTime).getHours()] += part;
+        }
+        if (state?.sessionId) {
+          let live = 0;
+          days.forEach((k, i) => { const v = liveStudyOn(state, k); if (v > 0) { live += v; out.perDay[i] += v; } });
+          if (live > 0) {
+            out.total += live; out.sessionCount++;
+            add(out.byCourse, state.courseId || '', live);
+            if (state.topicId) add(out.byTopic, state.topicId, live);
+            add(out.byActivity, state.activity || 'other', live);
+            out.byMode[state.mode === 'pomodoro' ? 'pomodoro' : 'stopwatch'] += live;
+          }
+        }
+        out.studiedDays = out.perDay.filter((v) => v >= 60000).length;
+        out.goalDays = out.perDay.filter((v) => v >= target).length;
+        let bi = 0;
+        out.perDay.forEach((v, i) => { if (v > out.perDay[bi]) bi = i; });
+        out.best = { key: days[bi], ms: out.perDay[bi] || 0 };
+        return out;
+      };
+
+      const days = rangeFor(offset);
+      const elapsed = days.filter((k) => k <= todayKey).length;
+      const inProgress = offset === 0;
+      const cur = aggregate(days);
+      const prevAll = rangeFor(offset - 1);
+      const prevDays = inProgress ? prevAll.slice(0, elapsed) : prevAll;
+      const prev = aggregate(prevDays);
+      const unit = period === 'week' ? 'week' : 'month';
+
+      const dayFmt = (k, o) => new Date(k + 'T12:00:00').toLocaleDateString(undefined, o);
+      const label = period === 'week'
+        ? `${dayFmt(days[0], { day: 'numeric', month: 'short' })} – ${dayFmt(days[6], { day: 'numeric', month: 'short', year: 'numeric' })}`
+        : dayFmt(days[0], { month: 'long', year: 'numeric' });
+      const titleWord = offset === 0 ? `This ${unit}` : (offset === -1 ? `Last ${unit}` : label);
+
+      const pctChange = prev.total > 0 ? Math.round(((cur.total - prev.total) / prev.total) * 100) : null;
+      const activeAvg = cur.studiedDays ? cur.total / cur.studiedDays : 0;
+      const nameOfCourse = (id) => (id ? courseName.get(id) || 'Deleted course' : 'No course');
+      const top = (map, nameFn, n = 5) => [...map.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, v]) => ({ name: nameFn(k), ms: v }));
+      const topCourses = top(cur.byCourse, nameOfCourse);
+      const topTopics = top(cur.byTopic, (id) => topicName.get(id) || 'Deleted topic');
+      const topActs = top(cur.byActivity, (id) => activityLabel(id));
+      const pct = (v, t) => (t > 0 ? Math.round((v / t) * 100) : 0);
+
+      // Plain-language insights, worked out from the numbers above.
+      const insights = [];
+      if (cur.total > 0) {
+        insights.push(`You studied on ${cur.studiedDays} of ${elapsed} ${elapsed === 1 ? 'day' : 'days'}${cur.goalDays ? ` and hit your daily target on ${cur.goalDays}` : ''}.`);
+        if (pctChange !== null && Math.abs(pctChange) >= 5) {
+          insights.push(`${pctChange > 0 ? 'Up' : 'Down'} ${Math.abs(pctChange)}% compared with ${inProgress ? `the same days of last ${unit}` : `the ${unit} before`}.`);
+        } else if (pctChange !== null) {
+          insights.push(`About the same as ${inProgress ? `the same days of last ${unit}` : `the ${unit} before`}.`);
+        } else {
+          insights.push(`No earlier ${unit} to compare with yet.`);
+        }
+        if (cur.best.ms > 0) insights.push(`Your best day was ${dayFmt(cur.best.key, { weekday: 'long', day: 'numeric', month: 'short' })} with ${formatHoursMinutes(cur.best.ms)}.`);
+        if (topCourses[0]) insights.push(`Most time went to ${topCourses[0].name} (${pct(topCourses[0].ms, cur.total)}%).`);
+        const dropped = [...prev.byCourse.entries()].filter(([id, v]) => id && v >= 30 * 60000 && !(cur.byCourse.get(id) > 0)).map(([id]) => nameOfCourse(id));
+        if (dropped.length) insights.push(`Not studied this ${unit}: ${dropped.slice(0, 3).join(', ')}.`);
+        if (cur.sessionCount >= 3) {
+          const hr = cur.byHour.indexOf(Math.max(...cur.byHour));
+          const h12 = hr % 12 === 0 ? 12 : hr % 12;
+          insights.push(`Most of your study starts around ${h12}${hr < 12 ? 'am' : 'pm'}.`);
+        }
+        if (cur.byMode.pomodoro > 0 && cur.byMode.stopwatch > 0) insights.push(`Pomodoro was ${pct(cur.byMode.pomodoro, cur.total)}% of your study time, stopwatch ${pct(cur.byMode.stopwatch, cur.total)}%.`);
+      }
+
+      const summaryText = () => [
+        `ReadClock ${unit}ly summary: ${label}`,
+        `Total study: ${formatHoursMinutes(cur.total)}${pctChange !== null ? ` (${pctChange > 0 ? '+' : ''}${pctChange}% vs earlier)` : ''}`,
+        `Days studied: ${cur.studiedDays}/${elapsed} · Sessions: ${cur.sessionCount} · Daily target met: ${cur.goalDays} ${cur.goalDays === 1 ? 'day' : 'days'}`,
+        `Average on study days: ${formatHoursMinutes(activeAvg)} · Longest session: ${formatHoursMinutes(cur.longest)}`,
+        topCourses.length ? `Courses: ${topCourses.map((c) => `${c.name} ${formatHoursMinutes(c.ms)}`).join(', ')}` : '',
+        ...insights.map((t) => `• ${t}`)
+      ].filter(Boolean).join('\n');
+
+      const maxDay = Math.max(target, ...cur.perDay, 1);
+      const bars = period === 'week'
+        ? `<div class="week-chart">${days.map((k, i) => {
+            const ms = cur.perDay[i];
+            return `<div class="week-col ${k === todayKey ? 'today' : ''}" aria-label="${dayFmt(k, { weekday: 'short' })}: ${formatHoursMinutes(ms)}">
+              <span class="week-val tabular-nums">${ms ? formatHoursMinutes(ms) : '–'}</span>
+              <div class="week-track"><div class="week-fill" style="height:${Math.round((ms / maxDay) * 100)}%;"></div></div>
+              <span class="week-day">${dayFmt(k, { weekday: 'short' })}</span></div>`;
+          }).join('')}</div>`
+        : `<div style="display:grid;grid-template-columns:repeat(${days.length},minmax(0,1fr));gap:2px;align-items:end;height:110px;">${days.map((k, i) => {
+            const ms = cur.perDay[i];
+            return `<div title="${dayFmt(k, { day: 'numeric', month: 'short' })}: ${formatHoursMinutes(ms)}" style="height:${Math.max(ms ? 4 : 1, Math.round((ms / maxDay) * 100))}%;border-radius:3px;background:${k === todayKey ? 'var(--accent-primary)' : (ms >= target ? 'linear-gradient(0deg,#27B99F,#78EBD0)' : 'var(--accent-ring)')};"></div>`;
+          }).join('')}</div>
+          <div class="row-meta" style="display:flex;justify-content:space-between;margin-top:6px;"><span>${dayFmt(days[0], { day: 'numeric', month: 'short' })}</span><span>${dayFmt(days[days.length - 1], { day: 'numeric', month: 'short' })}</span></div>`;
+
+      const rows = (list, total) => list.map((r) => `
+        <div style="margin-top:10px;">
+          <div class="card-header-row" style="margin-bottom:4px;">
+            <span class="row-title" style="white-space:normal;">${esc(r.name)}</span>
+            <span class="row-meta tabular-nums">${formatHoursMinutes(r.ms)} · ${pct(r.ms, total)}%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pct(r.ms, total)}%;"></div></div>
+        </div>`).join('');
+
+      container.innerHTML = `
+        <div class="view-stack">
+          <div class="card-header-row">
+            <button type="button" id="btn-back-more" class="btn btn-ghost btn-sm">← More</button>
+            <div class="segmented" role="tablist" aria-label="Summary period" style="max-width:200px;">
+              <button type="button" class="seg-btn ${period === 'week' ? 'active' : ''}" data-sum="week">Weekly</button>
+              <button type="button" class="seg-btn ${period === 'month' ? 'active' : ''}" data-sum="month">Monthly</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header-row" style="margin-bottom:var(--space-2);">
+              <button type="button" id="sum-prev" class="btn btn-ghost btn-sm" aria-label="Earlier ${unit}">←</button>
+              <div style="text-align:center;">
+                <div class="row-title">${esc(titleWord)}</div>
+                <div class="row-meta">${esc(label)}</div>
+              </div>
+              <button type="button" id="sum-next" class="btn btn-ghost btn-sm" aria-label="Later ${unit}" ${offset === 0 ? 'disabled' : ''}>→</button>
+            </div>
+            <div style="text-align:center;padding:var(--space-3) 0;">
+              <div class="timer-digits tabular-nums" style="font-size:2.4rem;">${formatHoursMinutes(cur.total)}</div>
+              <div class="row-meta">total study time${inProgress ? ' so far' : ''}</div>
+              ${pctChange !== null ? `<span class="pill ${pctChange >= 0 ? 'pill-success' : 'pill-warning'}" style="margin-top:8px;display:inline-block;">${pctChange > 0 ? '▲' : (pctChange < 0 ? '▼' : '=')} ${Math.abs(pctChange)}% vs ${inProgress ? `same days last ${unit}` : `${unit} before`}</span>` : ''}
+            </div>
+          </div>
+
+          ${cur.total === 0 ? `<div class="card empty-state"><p class="row-meta">No study recorded for this ${unit}. Finish a session and it will show up here.</p></div>` : `
+            <div class="stat-row">
+              <div class="stat-tile"><strong class="tabular-nums">${cur.studiedDays}/${elapsed}</strong><span>Days studied</span></div>
+              <div class="stat-tile"><strong class="tabular-nums">${formatHoursMinutes(activeAvg)}</strong><span>Avg / study day</span></div>
+              <div class="stat-tile"><strong class="tabular-nums">${cur.sessionCount}</strong><span>Sessions</span></div>
+            </div>
+            <div class="stat-row">
+              <div class="stat-tile"><strong class="tabular-nums">${cur.goalDays}</strong><span>Target days</span></div>
+              <div class="stat-tile"><strong class="tabular-nums">${formatHoursMinutes(cur.longest)}</strong><span>Longest session</span></div>
+              <div class="stat-tile"><strong class="tabular-nums">${formatHoursMinutes(cur.breakMs)}</strong><span>Breaks</span></div>
+            </div>
+
+            <div class="card">
+              <h3 class="card-title" style="margin-bottom:var(--space-3);">${period === 'week' ? 'Day by day' : 'Daily study'}</h3>
+              ${bars}
+            </div>
+
+            <div class="card">
+              <h3 class="card-title">Highlights</h3>
+              <div class="list-stack" style="margin-top:var(--space-2);">
+                ${insights.map((t) => `<p class="row-meta" style="white-space:normal;color:var(--text-primary);">• ${esc(t)}</p>`).join('')}
+              </div>
+            </div>
+
+            ${topCourses.length ? `<div class="card"><h3 class="card-title">By course</h3>${rows(topCourses, cur.total)}</div>` : ''}
+            ${topTopics.length ? `<div class="card"><h3 class="card-title">Top topics</h3>${rows(topTopics, cur.total)}</div>` : ''}
+            ${topActs.length ? `<div class="card"><h3 class="card-title">By activity</h3>${rows(topActs, cur.total)}</div>` : ''}
+
+            <button type="button" id="sum-copy" class="btn btn-secondary btn-lg btn-block">Copy summary</button>
+          `}
+        </div>
+      `;
+
+      container.querySelector('#btn-back-more')?.addEventListener('click', () => app.navigate('more'));
+      container.querySelectorAll('[data-sum]').forEach((b) => b.addEventListener('click', () => {
+        container.dataset.sumPeriod = b.dataset.sum;
+        container.dataset.sumOffset = '0';
+        renderSummary(container, app);
+      }));
+      container.querySelector('#sum-prev')?.addEventListener('click', () => {
+        container.dataset.sumOffset = String(offset - 1);
+        renderSummary(container, app);
+      });
+      container.querySelector('#sum-next')?.addEventListener('click', () => {
+        container.dataset.sumOffset = String(Math.min(0, offset + 1));
+        renderSummary(container, app);
+      });
+      container.querySelector('#sum-copy')?.addEventListener('click', async () => {
+        const text = summaryText();
+        try {
+          await navigator.clipboard.writeText(text);
+          app.showToast('Summary copied.');
+        } catch (_) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+            document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+            app.showToast('Summary copied.');
+          } catch (__) { app.showToast('Could not copy.', 'warn'); }
+        }
+      });
+    }
+
     async function renderMore(container, app) {
       const entries = [
+        { route: 'summary', title: 'Weekly & Monthly Summary', sub: 'Totals, trends, best days and highlights' },
         { route: 'reminders', title: 'Reminders', sub: 'Scheduled study alerts & target check-ins' },
         { route: 'settings', title: 'Settings', sub: 'Daily target, theme, Pomodoro defaults & quiet hours' },
         { route: 'history', title: 'Session History', sub: 'Search, edit, or delete saved sessions' },
@@ -4148,13 +4514,14 @@
           courses: ['Courses & Topics', 'Syllabus Manager'],
           timetable: ['Study Timetable', 'Weekly Study Blocks'],
           alarms: ['Alarm Configuration', 'Sounds, Snooze & Logs'],
-          backup: ['Backup & Restore', 'JSON Snapshot & Recovery']
+          backup: ['Backup & Restore', 'JSON Snapshot & Recovery'],
+          summary: ['Summary', 'Weekly & Monthly Review']
         };
         const [t, s] = titles[clean] || ['ReadClock', 'Reading Clock'];
         document.getElementById('view-title').textContent = t;
         document.getElementById('view-subtitle').textContent = s;
 
-        const navKey = ['reminders', 'settings', 'history', 'courses', 'timetable', 'alarms', 'backup'].includes(clean) ? 'more' : clean;
+        const navKey = ['reminders', 'settings', 'history', 'courses', 'timetable', 'alarms', 'backup', 'summary'].includes(clean) ? 'more' : clean;
         document.querySelectorAll('.bottom-nav .nav-item').forEach((btn) => {
           btn.classList.toggle('active', btn.dataset.route === navKey);
         });
@@ -4173,6 +4540,7 @@
           case 'timetable': return renderTimetable(main, this);
           case 'alarms': return renderAlarms(main, this);
           case 'backup': return renderBackup(main, this);
+          case 'summary': return renderSummary(main, this);
           case 'more':
           default: return renderMore(main, this);
         }
